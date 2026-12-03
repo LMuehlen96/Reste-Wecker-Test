@@ -332,7 +332,8 @@ function viewNeu() {
   let h = `<h2>${isRest ? 'Rest eintragen' : 'Packung erfassen'}</h2><div class="stack">`;
   if (!isRest) {
     h += `<div class="card">
-      ${f.scanPreview ? `<img class="preview" src="${f.scanPreview}" alt="Foto des Datums">` : ''}
+      ${f.scanPreview ? `<img class="preview" id="scanpreview" data-testid="scan-preview" src="${f.scanPreview}" alt="Foto des Datums"${f.ocrDone && ui.scanImg ? ' style="cursor:crosshair"' : ''}>` : ''}
+      ${f.ocrDone && ui.scanImg && f.ocrConf !== 'high' ? `<p class="small" data-testid="tap-hint"><strong>Tipp:</strong> Tippe im Foto genau auf das Datum – dann wird nur dieser Ausschnitt in voller Auflösung gelesen.</p>` : ''}
       ${f.ocrBusy ? `<p class="small">Texterkennung läuft … <span data-testid="ocr-status">${esc(f.ocrStatus || '')}</span></p><div class="progress"><div style="width:${Math.round((f.ocrProgress || 0) * 100)}%"></div></div>` : ''}
       ${f.ocrDone && f.date && f.ocrConf && f.ocrConf !== 'high' ? `<p class="small" data-testid="ocr-uncertain" style="color:var(--warn)"><strong>Unsicher erkannt – bitte mit der Packung vergleichen.</strong></p>` : ''}
       ${f.ocrDone && f.ocrAlt && f.ocrAlt.length ? `<div class="row small" data-testid="ocr-alternatives"><span class="muted">Oder:</span>${f.ocrAlt.map((d) => `<button data-act="alt-date" data-date="${d}" data-testid="alt-date">${RW.formatDE(d)}</button>`).join('')}</div>` : ''}
@@ -426,16 +427,30 @@ function viewSettings() {
 // ---------- Ereignisse ----------
 let timerInt;
 function applyLiveText(txt) {
+  // Wichtig: hier nicht neu zeichnen – sonst verliert das Feld nach jedem Zeichen den Fokus (iPhone-Tastatur schließt sich).
   const f = ui.form; if (!f) return;
+  f.liveText = txt;
   const r = RW.parseLabelText(txt, today());
   const hint = $('[data-testid="livetext-hint"]');
   if (r.date) {
     f.date = r.date; if (r.dateType) f.dateType = r.dateType; if (r.openedDays) f.openedDays = r.openedDays;
-    f.ocrConf = 'high'; f.ocrAlt = []; f.liveText = txt; render();
-    const h2 = $('[data-testid="livetext-hint"]'); if (h2) { h2.hidden = false; h2.textContent = `Übernommen: ${RW.formatDE(r.date)}${r.dateType ? '' : ' – bitte Datumsart wählen'}`; }
-  } else if (hint) { hint.hidden = false; hint.textContent = txt.trim() ? 'Noch kein Datum im Text gefunden.' : ''; }
+    f.ocrConf = 'high'; f.ocrAlt = [];
+    const d = $('#f-date'); if (d) d.value = r.date;
+    if (r.dateType) document.querySelectorAll('[data-act="type"]').forEach((b) => b.setAttribute('aria-pressed', String(b.dataset.type === r.dateType)));
+    if (hint) { hint.hidden = false; hint.textContent = `Übernommen: ${RW.formatDE(r.date)}${f.dateType ? '' : ' – bitte Datumsart wählen'}`; }
+  } else if (hint) { hint.hidden = !txt.trim(); hint.textContent = 'Noch kein Datum im Text gefunden.'; }
 }
 function bind(v) {
+  const pv = $('#scanpreview', v);
+  if (pv && ui.form && ui.form.ocrDone && ui.scanImg) pv.addEventListener('click', (e) => {
+    const r = pv.getBoundingClientRect();
+    // Bild ist mit object-fit: contain dargestellt -> tatsächliche Bildfläche berechnen
+    const iw = ui.scanImg.naturalWidth || ui.scanImg.width, ih = ui.scanImg.naturalHeight || ui.scanImg.height;
+    const sc = Math.min(r.width / iw, r.height / ih), dw = iw * sc, dh = ih * sc;
+    const x = (e.clientX - r.left - (r.width - dw) / 2) / dw, y = (e.clientY - r.top - (r.height - dh) / 2) / dh;
+    if (x < 0 || x > 1 || y < 0 || y > 1) return;
+    syncForm(); startScan(null, null, { x, y });
+  });
   const lt = $('#f-livetext', v); if (lt) { if (ui.form && ui.form.liveText) lt.value = ui.form.liveText; lt.addEventListener('input', () => { syncForm(); applyLiveText(lt.value); }); }
   v.querySelectorAll('[data-act]').forEach((el) => el.addEventListener('click', onAct));
   ['#scanfile', '#scanfile2'].forEach((s) => { const i = $(s, v); if (i) i.addEventListener('change', (e) => e.target.files[0] && startScan(e.target.files[0])); });
@@ -454,7 +469,8 @@ function syncForm() {
   const m = $('#f-made'); if (m) f.createdAt = m.value || today();
   const r = $('#f-remember'); if (r) f.rememberEarly = r.checked;
 }
-function newForm(kind) { return { kind, qty: 1, name: '', date: null, dateType: null, early: null, startedAt: Date.now() }; }
+function newForm(kind) { ui.scanImg = null; return newFormInner(kind); }
+function newFormInner(kind) { return { kind, qty: 1, name: '', date: null, dateType: null, early: null, startedAt: Date.now() }; }
 
 function onAct(e) {
   const el = e.currentTarget; const a = el.dataset.act; const id = el.dataset.id;
@@ -557,18 +573,32 @@ async function getWorker(onProgress) {
   window.__ocrLogger = onProgress;
   return workerP;
 }
-async function startScan(file, sample) {
+// Ausschnitt um eine angetippte Stelle in voller Auflösung (quadratisch, damit auch schräge Aufdrucke hineinpassen)
+function cropAround(img, rx, ry) {
+  const W = img.naturalWidth || img.width, H = img.naturalHeight || img.height;
+  const side = Math.round(Math.max(W, H) * 0.38);
+  const cw = Math.min(W, side), ch = Math.min(H, side);
+  const x = Math.max(0, Math.min(W - cw, Math.round(rx * W - cw / 2))), y = Math.max(0, Math.min(H - ch, Math.round(ry * H - ch / 2)));
+  const c = document.createElement('canvas'); c.width = cw; c.height = ch; c.getContext('2d').drawImage(img, x, y, cw, ch, 0, 0, cw, ch);
+  return c;
+}
+async function startScan(file, sample, cropPoint) {
   const keep = ui.form && ui.form.kind === 'pack' ? ui.form : null;
   if (keep) syncForm();
   ui.form = keep || newForm('pack'); tab = 'neu';
   const f = ui.form;
   f.ocrBusy = true; f.ocrDone = false; f.ocrStatus = 'Bild wird vorbereitet'; f.ocrProgress = 0;
   try {
-    const src = sample ? sampleLabel(sample) : await fileToDataURL(file);
-    f.scanPreview = src; render();
-    const img = await loadImage(src);
+    let img;
+    if (cropPoint && ui.scanImg) { f.ocrStatus = 'Ausschnitt wird gelesen'; render(); img = cropAround(ui.scanImg, cropPoint.x, cropPoint.y); }
+    else {
+      const src = sample ? sampleLabel(sample) : await fileToDataURL(file);
+      f.scanPreview = src; render();
+      img = await loadImage(src); ui.scanImg = img;
+    }
     const worker = await getWorker((m) => { f.ocrStatus = m.status === 'recognizing text' ? 'Text wird gelesen' : 'Erkennung wird geladen'; f.ocrProgress = m.progress || 0; const s = $('[data-testid="ocr-status"]'); if (s) s.textContent = f.ocrStatus; const bar = $('.progress > div'); if (bar) bar.style.width = Math.round(f.ocrProgress * 100) + '%'; });
     const r = await RWOCR.recognizeDate(img, worker, { today: today(), onStep: (name) => { f.ocrStatus = `Durchgang: ${name}`; const s = $('[data-testid="ocr-status"]'); if (s) s.textContent = f.ocrStatus; } });
+    if (cropPoint && !r.date) toast('Im Ausschnitt kein Datum gefunden. Bitte genauer auf das Datum tippen oder unten eingeben.');
     Object.assign(f, { ocrText: r.text, date: r.date || f.date, dateType: r.dateType || f.dateType, precision: r.precision, yearInferred: r.yearInferred, openedDays: r.openedDays, ocrConf: r.confidence, ocrAlt: r.alternatives || [] });
     if (sample && !f.name) f.name = sample === 'use_by' ? 'Hähnchenbrust' : sample === 'month' ? 'Haferflocken' : 'Naturjoghurt';
     if (file) try { f.photo = f.photo || await thumbFromFile(file, 240); } catch (_) {}

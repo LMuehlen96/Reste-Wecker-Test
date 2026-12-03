@@ -55,9 +55,14 @@
   // Hintergrund-Ausgleich: Bild / großflächig weichgezeichnetes Bild -> entfernt Verläufe, Glanzlichter, Folie
   function flatten(im) {
     const bg = boxBlur(im, Math.max(15, Math.round(Math.min(im.w, im.h) / 12)));
+    const sm = boxBlur(im, 1); // leichtes Entrauschen
     const out = new Float32Array(im.gray.length);
-    for (let i = 0; i < out.length; i++) out[i] = (im.gray[i] / Math.max(8, bg.gray[i])) * 200;
-    return percentileStretch({ ...im, gray: out }, 0.01, 0.99);
+    // Verhältnis Pixel/Hintergrund: ≥ 0,93 (Rauschen, Struktur) wird weiß, Schrift (deutlich dunkler) wird dunkel
+    for (let i = 0; i < out.length; i++) {
+      const r = sm.gray[i] / Math.max(8, bg.gray[i]);
+      out[i] = r >= 0.93 ? 255 : r <= 0.45 ? 0 : ((r - 0.45) / 0.48) * 255;
+    }
+    return { ...im, gray: out };
   }
   function otsu(im) {
     const hist = new Uint32Array(256); for (const v of im.gray) hist[Math.max(0, Math.min(255, v | 0))]++;
@@ -100,6 +105,42 @@
     return { date, dateType, precision: e.precision || 'day', yearInferred: e.yearInferred, confidence, openedDays: meta.openedDays || null, alternatives };
   }
 
+  // ---------- Lage erkennen (schräg / hochkant) ----------
+  // Winkel der Textzeilen über Projektionsprofile: Bei der richtigen Drehung liegen die Schriftpixel
+  // in wenigen schmalen Zeilen -> die Summe der quadrierten Zeilensummen ist maximal.
+  function estimateAngle(img) {
+    const g = toGray(img, 900);
+    const up = median(g) > 110 ? g : invert(g);
+    const bin = otsu(flatten(up));
+    const pts = [];
+    for (let y = 0; y < bin.h; y++) for (let x = 0; x < bin.w; x++) if (bin.gray[y * bin.w + x] === 0) pts.push(x, y);
+    if (pts.length < 200) return 0;
+    const step = Math.max(1, Math.floor(pts.length / 2 / 25000)) * 2; // höchstens ~25 000 Punkte
+    const diag = Math.ceil(Math.hypot(bin.w, bin.h)); const bins = new Float64Array(2 * diag + 2);
+    const score = (deg) => {
+      const t = deg * Math.PI / 180, s = Math.sin(t), c = Math.cos(t); bins.fill(0);
+      for (let i = 0; i < pts.length; i += step) bins[Math.round(-pts[i] * s + pts[i + 1] * c) + diag]++;
+      let q = 0; for (let i = 0; i < bins.length; i++) q += bins[i] * bins[i]; return q;
+    };
+    let best = 0, bestS = -1;
+    for (let d = -90; d < 90; d += 3) { const v = score(d); if (v > bestS) { bestS = v; best = d; } }
+    for (let d = best - 3; d <= best + 3; d += 0.5) { const v = score(d); if (v > bestS) { bestS = v; best = d; } }
+    return best;
+  }
+  // Bild um deg drehen (Text danach waagerecht), Hintergrund mit Randfarbe füllen
+  function rotated(img, deg, maxSide) {
+    const t = deg * Math.PI / 180, W = img.width, H = img.height;
+    const scale = Math.min(2.5, maxSide / Math.max(W, H));
+    const w = W * scale, h = H * scale;
+    const cw = Math.ceil(Math.abs(w * Math.cos(t)) + Math.abs(h * Math.sin(t)));
+    const ch = Math.ceil(Math.abs(w * Math.sin(t)) + Math.abs(h * Math.cos(t)));
+    const c = document.createElement('canvas'); c.width = cw; c.height = ch; const g = c.getContext('2d');
+    const probe = toGray(img, 200); const m = median(probe);
+    g.fillStyle = `rgb(${m},${m},${m})`; g.fillRect(0, 0, cw, ch);
+    g.translate(cw / 2, ch / 2); g.rotate(t); g.drawImage(img, -w / 2, -h / 2, w, h);
+    return c;
+  }
+
   async function setParams(worker, p) { try { await worker.setParameters(p); } catch (_) {} }
 
   /**
@@ -110,6 +151,8 @@
    */
   async function recognizeDate(img, worker, opts = {}) {
     const today = opts.today || RW.todayLocal();
+    const t0 = Date.now(), budget = opts.budgetMs || 20000; // Zeitbudget: danach mit dem besten bisherigen Ergebnis aufhören
+    const overBudget = () => Date.now() - t0 > budget;
     const step = opts.onStep || (() => {});
     const texts = [];
     if (opts.method === 'v02') {
@@ -119,35 +162,79 @@
       const r = RW.parseLabelText(data.text, today);
       return { date: r.date, dateType: r.dateType, precision: r.precision, yearInferred: r.yearInferred, openedDays: r.openedDays, confidence: r.confidence, text: data.text, passes: 1 };
     }
-    const base = toGray(img, 1800);
+    const v04 = opts.method !== 'v03';
+    let angle = 0;
+    if (v04) { step('Lage bestimmen'); angle = estimateAngle(img); }
+    // Text waagerecht drehen; große Handyfotos in höherer Auflösung verarbeiten (schmale Aufdrucke)
+    const rot = v04 ? rotated(img, -angle, 2400) : img;
+    const tally = {}, meta = { types: {} }; let passes = 0;
+    // Datum im Bild suchen: schneller Durchgang in mittlerer Auflösung, dann nur die Zeilen mit Datum/Schlüsselwort
+    // in voller Auflösung weiterlesen (hilft bei schmalen Aufdrucken in großen Fotos und spart Zeit).
+    let src = rot;
+    if (v04 && opts.locate !== false) {
+      step('Datum suchen');
+      const g = toGray(rot, 1400); const u = median(g) > 110 ? g : invert(g); const fl = flatten(u);
+      await setParams(worker, { tessedit_pageseg_mode: '11', tessedit_char_whitelist: '' });
+      const { data } = await worker.recognize(toCanvas(fl), {}, { text: true, blocks: true }); passes++;
+      texts.push(`[Suche] ${data.text}`); collect(data.text, today, 1, tally, meta);
+      const lines = [];
+      for (const b of data.blocks || []) for (const pg of b.paragraphs || []) for (const ln of pg.lines || []) lines.push(ln);
+      const hits = lines.filter((l) => /\d\s?[.,\/-]\s?\d|haltbar|verbr|mhd|ende|bis/i.test(l.text) && /\d/.test(l.text + (lines[lines.indexOf(l) + 1]?.text || '')));
+      if (hits.length) {
+        const lh = Math.max(...hits.map((l) => l.bbox.y1 - l.bbox.y0));
+        let x0 = Math.min(...hits.map((l) => l.bbox.x0)), x1 = Math.max(...hits.map((l) => l.bbox.x1));
+        let y0 = Math.min(...hits.map((l) => l.bbox.y0)), y1 = Math.max(...hits.map((l) => l.bbox.y1));
+        const k = rot.width / fl.w; // Faktor auf das gedrehte Bild
+        x0 = Math.max(0, (x0 - 3 * lh) * k); x1 = Math.min(rot.width, (x1 + 6 * lh) * k);
+        y0 = Math.max(0, (y0 - 2.5 * lh) * k); y1 = Math.min(rot.height, (y1 + 2.5 * lh) * k);
+        if ((x1 - x0) * (y1 - y0) < 0.7 * rot.width * rot.height) {
+          const c = document.createElement('canvas'); c.width = Math.round(x1 - x0); c.height = Math.round(y1 - y0);
+          c.getContext('2d').drawImage(rot, x0, y0, c.width, c.height, 0, 0, c.width, c.height); src = c;
+        }
+      }
+      const first = decide(tally, meta);
+      if (first.confidence === 'high') return { ...first, angle, text: texts.join('\n'), passes };
+    }
+    const base = toGray(src, 1800);
     const darkText = median(base) > 110; // dunkle Schrift auf hellem Grund?
     const upright = darkText ? base : invert(base); // immer: dunkle Schrift, heller Grund
     const pos = flatten(upright);
-    const unit = Math.max(base.w, base.h) / 600;    // grobe Größenordnung der Punktabstände
+    const unit = Math.min(Math.max(base.w, base.h), 1800) / 600; // grobe Größenordnung der Punktabstände
     const variants = [
       ['Ausgleich', () => pos],
       ['Punkte verbunden', () => joinDots(pos, Math.max(2, Math.round(unit * 1.2)))],
       ['Punkte stark verbunden', () => joinDots(pos, Math.max(3, Math.round(unit * 2)))],
       ['Original', () => percentileStretch(upright)],
     ];
-    const tally = {}, meta = { types: {} }; let passes = 0;
     const run = async (name, im, psm, whitelist, weight) => {
       step(name); await setParams(worker, { tessedit_pageseg_mode: psm, tessedit_char_whitelist: whitelist });
       const { data } = await worker.recognize(toCanvas(im)); passes++; texts.push(`[${name}/psm${psm}${whitelist ? '/Ziffern' : ''}] ${data.text}`);
       collect(data.text, today, weight, tally, meta);
     };
+    const done = (res) => ({ ...res, angle, text: texts.join('\n'), passes });
     for (const [name, make] of variants) {
+      if (overBudget()) return done(decide(tally, meta));
       const im = make();
       await run(name, im, '11', '', 2);                 // ganzer Text, verstreute Blöcke
       let res = decide(tally, meta);
-      if (res.confidence === 'high') return { ...res, text: texts.join('\n'), passes };
+      if (res.confidence === 'high') return done(res);
       await run(name, im, '11', '0123456789./-:', 1); // nur Ziffern und Trenner
       res = decide(tally, meta);
-      if (res.confidence === 'high') return { ...res, text: texts.join('\n'), passes };
+      if (res.confidence === 'high') return done(res);
+      if (overBudget()) return done(res);
+    }
+    // Lage könnte auf dem Kopf stehen: um 180° gedreht noch einmal versuchen
+    if (v04 && decide(tally, meta).confidence !== 'medium' && !overBudget()) {
+      const flipped = rotated(img, -angle + 180, 2400);
+      const fb = toGray(flipped, 2400); const fu = median(fb) > 110 ? fb : invert(fb); const fp = flatten(fu);
+      for (const [name, im] of [['gedreht: Ausgleich', fp], ['gedreht: Punkte verbunden', joinDots(fp, Math.max(2, Math.round(unit * 1.2)))]]) {
+        await run(name, im, '11', '', 2);
+        const res = decide(tally, meta); if (res.confidence === 'high') return done(res);
+      }
     }
     await setParams(worker, { tessedit_char_whitelist: '' });
-    return { ...decide(tally, meta), text: texts.join('\n'), passes };
+    return done(decide(tally, meta));
   }
 
-  root.RWOCR = { recognizeDate, _img: { toGray, toCanvas, flatten, joinDots, invert, percentileStretch } };
+  root.RWOCR = { recognizeDate, estimateAngle, _img: { toGray, toCanvas, flatten, joinDots, invert, percentileStretch } };
 })(typeof self !== 'undefined' ? self : this);
