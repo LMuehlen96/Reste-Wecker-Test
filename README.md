@@ -1,5 +1,5 @@
 # Reste-Wecker (Prototyp)
-
+https://lmuehlen96.github.io/Reste-Wecker-Test/
 Teil von SmartLife. Erinnert an Mindesthaltbarkeitsdatum, Verbrauchsdatum und Reste.
 Alle Einträge und Fotos bleiben auf dem Gerät; die App sendet keine Daten.
 
