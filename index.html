@@ -140,6 +140,7 @@ details summary { cursor: pointer; font-weight: 700; }
 </div></nav>
 
 <script src="logic.js"></script>
+<script src="ocr-pipeline.js"></script>
 <script>
 (() => {
 'use strict';
@@ -333,11 +334,16 @@ function viewNeu() {
     h += `<div class="card">
       ${f.scanPreview ? `<img class="preview" src="${f.scanPreview}" alt="Foto des Datums">` : ''}
       ${f.ocrBusy ? `<p class="small">Texterkennung läuft … <span data-testid="ocr-status">${esc(f.ocrStatus || '')}</span></p><div class="progress"><div style="width:${Math.round((f.ocrProgress || 0) * 100)}%"></div></div>` : ''}
+      ${f.ocrDone && f.date && f.ocrConf && f.ocrConf !== 'high' ? `<p class="small" data-testid="ocr-uncertain" style="color:var(--warn)"><strong>Unsicher erkannt – bitte mit der Packung vergleichen.</strong></p>` : ''}
+      ${f.ocrDone && f.ocrAlt && f.ocrAlt.length ? `<div class="row small" data-testid="ocr-alternatives"><span class="muted">Oder:</span>${f.ocrAlt.map((d) => `<button data-act="alt-date" data-date="${d}" data-testid="alt-date">${RW.formatDE(d)}</button>`).join('')}</div>` : ''}
       ${f.ocrDone ? `<p class="small" data-testid="ocr-result">${f.date ? `Erkannt: <strong>${RW.formatDE(f.date)}</strong>${f.yearInferred ? ' (Jahr ergänzt)' : ''}${f.precision === 'month' ? ' (Monatsende)' : ''}${f.precision === 'year' ? ' (Jahresende)' : ''} · ${f.dateType ? (f.dateType === 'use_by' ? '„zu verbrauchen bis“' : '„mindestens haltbar bis“') : 'Datumsart nicht erkannt – bitte wählen'}` : 'Kein Datum erkannt. Bitte unten eingeben oder neu fotografieren.'}</p>
         <details><summary class="small">Gelesener Text</summary><div class="ocrraw" data-testid="ocr-raw">${esc(f.ocrText || '')}</div></details>` : ''}
       <label class="btn" style="text-align:center">${f.scanPreview ? 'Datum neu fotografieren' : 'Datum fotografieren'}<input type="file" accept="image/*" capture="environment" id="scanfile2" hidden></label>
     </div>
     <div class="card">
+      <label for="f-livetext">Datum per Live Text <span class="muted small">(iPhone: ins Feld tippen → „Text scannen“)</span></label>
+      <input type="text" id="f-livetext" data-testid="f-livetext" inputmode="text" autocomplete="off" placeholder="z. B. mindestens haltbar bis 12.03.27" value="">
+      <p class="muted small" data-testid="livetext-hint" hidden></p>
       <label for="f-date">Datum – bitte prüfen</label>
       <input type="date" id="f-date" data-testid="f-date" value="${f.date || ''}">
       <div class="seg" role="group" aria-label="Datumsart">
@@ -419,7 +425,18 @@ function viewSettings() {
 
 // ---------- Ereignisse ----------
 let timerInt;
+function applyLiveText(txt) {
+  const f = ui.form; if (!f) return;
+  const r = RW.parseLabelText(txt, today());
+  const hint = $('[data-testid="livetext-hint"]');
+  if (r.date) {
+    f.date = r.date; if (r.dateType) f.dateType = r.dateType; if (r.openedDays) f.openedDays = r.openedDays;
+    f.ocrConf = 'high'; f.ocrAlt = []; f.liveText = txt; render();
+    const h2 = $('[data-testid="livetext-hint"]'); if (h2) { h2.hidden = false; h2.textContent = `Übernommen: ${RW.formatDE(r.date)}${r.dateType ? '' : ' – bitte Datumsart wählen'}`; }
+  } else if (hint) { hint.hidden = false; hint.textContent = txt.trim() ? 'Noch kein Datum im Text gefunden.' : ''; }
+}
 function bind(v) {
+  const lt = $('#f-livetext', v); if (lt) { if (ui.form && ui.form.liveText) lt.value = ui.form.liveText; lt.addEventListener('input', () => { syncForm(); applyLiveText(lt.value); }); }
   v.querySelectorAll('[data-act]').forEach((el) => el.addEventListener('click', onAct));
   ['#scanfile', '#scanfile2'].forEach((s) => { const i = $(s, v); if (i) i.addEventListener('change', (e) => e.target.files[0] && startScan(e.target.files[0])); });
   const pf = $('#photofile', v); if (pf) pf.addEventListener('change', async (e) => { if (!e.target.files[0]) return; syncForm(); ui.form.photo = await thumbFromFile(e.target.files[0], 240); render(); });
@@ -451,6 +468,7 @@ function onAct(e) {
     case 'new-rest': ui.form = newForm('rest'); ui.form.createdAt = today(); return render();
     case 'new-pack-manual': ui.form = newForm('pack'); ui.form.ocrDone = false; return render();
     case 'sample': return startScan(null, el.dataset.sample);
+    case 'alt-date': syncForm(); ui.form.date = el.dataset.date; ui.form.ocrAlt = []; ui.form.ocrConf = 'high'; return render();
     case 'type': syncForm(); ui.form.dateType = el.dataset.type; return render();
     case 'fqty': syncForm(); ui.form.qty = Math.max(1, ui.form.qty + Number(el.dataset.d));
       if (RW.needsEarlyPrompt(ui.form.qty) && !ui.form.early) { const p = S.prefs.early[RW.normName(ui.form.name)]; if (p) ui.form.early = p; }
@@ -550,9 +568,8 @@ async function startScan(file, sample) {
     f.scanPreview = src; render();
     const img = await loadImage(src);
     const worker = await getWorker((m) => { f.ocrStatus = m.status === 'recognizing text' ? 'Text wird gelesen' : 'Erkennung wird geladen'; f.ocrProgress = m.progress || 0; const s = $('[data-testid="ocr-status"]'); if (s) s.textContent = f.ocrStatus; const bar = $('.progress > div'); if (bar) bar.style.width = Math.round(f.ocrProgress * 100) + '%'; });
-    const { data } = await worker.recognize(preprocess(img));
-    const r = RW.parseLabelText(data.text, today());
-    Object.assign(f, { ocrText: data.text, date: r.date || f.date, dateType: r.dateType || f.dateType, precision: r.precision, yearInferred: r.yearInferred, openedDays: r.openedDays });
+    const r = await RWOCR.recognizeDate(img, worker, { today: today(), onStep: (name) => { f.ocrStatus = `Durchgang: ${name}`; const s = $('[data-testid="ocr-status"]'); if (s) s.textContent = f.ocrStatus; } });
+    Object.assign(f, { ocrText: r.text, date: r.date || f.date, dateType: r.dateType || f.dateType, precision: r.precision, yearInferred: r.yearInferred, openedDays: r.openedDays, ocrConf: r.confidence, ocrAlt: r.alternatives || [] });
     if (sample && !f.name) f.name = sample === 'use_by' ? 'Hähnchenbrust' : sample === 'month' ? 'Haferflocken' : 'Naturjoghurt';
     if (file) try { f.photo = f.photo || await thumbFromFile(file, 240); } catch (_) {}
   } catch (err) {

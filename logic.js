@@ -51,9 +51,11 @@
   function normalizeOcr(text) {
     let t = String(text || '').replace(/\r/g, '\n');
     // typische OCR-Verwechslungen nur innerhalb ziffernähnlicher Gruppen korrigieren
-    t = t.replace(/[0-9OoIlS|]{1,4}(?:[.,/\-][0-9OoIlS|]{1,4}){1,2}\.?/g, (g) =>
-      g.replace(/[Oo]/g, '0').replace(/[Il|]/g, '1').replace(/S/g, '5')
-        .replace(/,/g, (g.match(/[.,/\-]/g) || []).length >= 2 ? '.' : ','));
+    // Leerzeichen statt Punkt zwischen Tag und Monat („05 12.26“)
+    t = t.replace(/(?<![\d.])(\d{2}) (\d{2}\.\d{2,4})(?![\d])/g, '$1.$2');
+    t = t.replace(/[0-9OoIlSZBDü|]{1,4}(?:[.,/\-][0-9OoIlSZBDü|]{1,4}){1,2}\.?/g, (g) =>
+      /\d/.test(g) ? g.replace(/[OoDü]/g, '0').replace(/[Il|]/g, '1').replace(/S/g, '5').replace(/Z/g, '2').replace(/B/g, '8')
+        .replace(/,/g, (g.match(/[.,/\-]/g) || []).length >= 2 ? '.' : ',') : g);
     return t;
   }
 
@@ -65,7 +67,17 @@
   }
 
   // Liefert Kandidaten in Lesereihenfolge.
+  // Häufige Ziffern-Verwechslungen bei Punktmatrix-Druck (0 als 8/6/9 gelesen) – nur für sonst ungültige Felder
+  function repairNum(str, ok) {
+    if (ok(+str)) return { v: +str, fixed: false };
+    for (let i = 0; i < str.length; i++) {
+      if ('869'.includes(str[i])) { const t = str.slice(0, i) + '0' + str.slice(i + 1); if (ok(+t)) return { v: +t, fixed: true }; }
+    }
+    return null;
+  }
   function findDates(text, today) {
+    const ty0 = Number(today.slice(0, 4));
+    const okYear = (y) => { const yy = y < 100 ? y + 2000 : y; return yy >= ty0 - 1 && yy <= ty0 + 6; };
     const out = [];
     const used = [];
     const mark = (i, len) => used.push([i, i + len]);
@@ -74,26 +86,30 @@
     // TT.MM.JJJJ / TT.MM.JJ (Trenner . / -)
     const reFull = /(?<!\d)(\d{1,2})\s?[./-]\s?(\d{1,2})\s?[./-]\s?(\d{4}|\d{2})(?!\d)/g;
     while ((m = reFull.exec(text))) {
-      const d = +m[1], mo = +m[2]; let y = +m[3]; if (y < 100) y += 2000;
-      if (isValidDate(y, mo, d)) { out.push({ index: m.index, date: iso(y, mo, d), precision: 'day', raw: m[0] }); mark(m.index, m[0].length); }
+      const D = repairNum(m[1], (v) => v >= 1 && v <= 31), M = repairNum(m[2], (v) => v >= 1 && v <= 12), Y = repairNum(m[3], okYear);
+      if (!D || !M || !Y) continue;
+      const d = D.v, mo = M.v; let y = Y.v; if (y < 100) y += 2000;
+      if (isValidDate(y, mo, d)) { out.push({ index: m.index, date: iso(y, mo, d), precision: 'day', raw: m[0], repaired: D.fixed || M.fixed || Y.fixed }); mark(m.index, m[0].length); }
     }
     // „Ende MM.JJJJ“ bzw. MM.JJJJ / MM/JJ ohne Tag  (3–18 Monate)
-    const reMonth = /(?<![\d.])(ende\s*)?(\d{1,2})\s?[./-]\s?(\d{4}|\d{2})(?![\d.])/gi;
+    // nur mit „Ende“ davor oder freistehend mit zweistelligem Monat (kein Rest eines Datums wie „-1-2027“)
+    const reMonth = /(?<![\d.,\-\/:]\s?)(ende\s*)?(\d{1,2})\s?[./-]\s?(\d{4}|\d{2})(?![\d.])/gi;
     while ((m = reMonth.exec(text))) {
+      if (!m[1] && m[2].length < 2) continue;
       if (!free(m.index + (m[1] ? m[1].length : 0))) continue;
-      const mo = +m[2]; let y = +m[3]; if (y < 100) y += 2000;
-      const ty = Number(today.slice(0, 4));
-      if (mo >= 1 && mo <= 12 && y >= ty - 1 && y <= ty + 6) {
-        out.push({ index: m.index, date: endOfMonth(y, mo), precision: 'month', raw: m[0].trim() }); mark(m.index, m[0].length);
+      const M = repairNum(m[2], (v) => v >= 1 && v <= 12), Y = repairNum(m[3], okYear);
+      if (M && Y) {
+        let y = Y.v; if (y < 100) y += 2000;
+        out.push({ index: m.index, date: endOfMonth(y, M.v), precision: 'month', raw: m[0].trim(), repaired: M.fixed || Y.fixed }); mark(m.index, m[0].length);
       }
     }
     // TT.MM. ohne Jahr (< 3 Monate)
-    const reDayMonth = /(?<![\d.,])(\d{1,2})\s?\.\s?(\d{1,2})\s?\.?(?![\d])(?!\s*(?:%|g\b|kg|ml|l\b|cm|mm))/g;
+    const reDayMonth = /(?<![\d.,])(\d{2})\s?\.\s?(\d{2})\s?\.?(?![\d])(?!\s*(?:%|g\b|kg|ml|l\b|cm|mm))/g;
     while ((m = reDayMonth.exec(text))) {
       if (!free(m.index)) continue;
-      const d = +m[1], mo = +m[2];
-      const date = (d >= 1 && d <= 31 && mo >= 1 && mo <= 12) ? inferYear(d, mo, today) : null;
-      if (date) { out.push({ index: m.index, date, precision: 'day', yearInferred: true, raw: m[0] }); mark(m.index, m[0].length); }
+      const D = repairNum(m[1], (v) => v >= 1 && v <= 31), M = repairNum(m[2], (v) => v >= 1 && v <= 12);
+      const date = D && M ? inferYear(D.v, M.v, today) : null;
+      if (date) { out.push({ index: m.index, date, precision: 'day', yearInferred: true, raw: m[0], repaired: D.fixed || M.fixed }); mark(m.index, m[0].length); }
     }
     // nur Jahr (> 18 Monate) – nur zusammen mit Schlüsselwort
     const reYear = /(?:ende|bis)[\s:.]*(20\d{2})(?!\d)/gi;
@@ -131,6 +147,8 @@
       yearInferred: !!(chosen && chosen.yearInferred),
       dateType, openedDays, confidence,
       candidates: all.map((c) => c.date),
+      repaired: !!(chosen && chosen.repaired),
+      candidateInfo: all.map((c) => ({ date: c.date, repaired: !!c.repaired })),
       raw: chosen ? chosen.raw : null,
     };
   }
