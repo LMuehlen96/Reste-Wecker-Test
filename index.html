@@ -586,7 +586,10 @@ window.__RW_STATE = () => S; // für automatische Tests
 </script>
 <script>
 if ('serviceWorker' in navigator && (location.protocol === 'https:' || location.hostname === 'localhost')) {
-  navigator.serviceWorker.register('sw.js').catch(() => {});
+  // Neue Version: sobald der neue Service Worker übernimmt, einmal neu laden (nicht beim allerersten Start)
+  const hadController = !!navigator.serviceWorker.controller; let reloaded = false;
+  navigator.serviceWorker.addEventListener('controllerchange', () => { if (hadController && !reloaded) { reloaded = true; location.reload(); } });
+  navigator.serviceWorker.register('sw.js', { updateViaCache: 'none' }).then((r) => r.update()).catch(() => {});
 }
 try { navigator.storage && navigator.storage.persist && navigator.storage.persist(); } catch (_) {}
 </script>
